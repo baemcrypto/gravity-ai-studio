@@ -1,34 +1,54 @@
 name: Build Gravity AI Studio APK
+
 on:
   workflow_dispatch:
   push:
     branches: [main, master]
+
 permissions:
   contents: read
+
 jobs:
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 35
+
     steps:
       - uses: actions/checkout@v4
+
+      - name: Extract project ZIP
+        run: |
+          unzip -o Gravity_AI_Studio_v0.2.zip \
+            -x '.github/*'
+          ls -la
+          test -f pubspec.yaml
+          test -f lib/main.dart
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
-      - name: Generate Android platform scaffold
+
+      - name: Generate Android platform
         run: bash setup_android.sh
+
       - name: Fetch dependencies
         run: flutter pub get
+
       - name: Check Dart code
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
       - name: Unit tests
         run: flutter test
-      - name: Build installable debug APK
+
+      - name: Build APK
         run: flutter build apk --debug
+
       - uses: actions/upload-artifact@v4
         with:
           name: Gravity-AI-Studio-Android
