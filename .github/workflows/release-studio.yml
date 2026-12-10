@@ -1,0 +1,110 @@
+name: Build signed Gravity AI Studio release
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: studio
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract customer source
+        working-directory: .
+        run: |
+          set -euo pipefail
+          mkdir studio
+          unzip -q Gravity_AI_Studio_v0.2.zip -d studio -x '.github/*'
+          python3 - <<'PY'
+          from pathlib import Path
+          import re, base64
+          s = Path('studio/lib/license_config.dart').read_text()
+          m = re.search(r"const\s+licensePublicKey\s*=\s*'([A-Za-z0-9_-]+)'\s*;", s)
+          assert m, 'Customer license public key is missing; do not release a developer ZIP'
+          key = m[1]
+          assert len(base64.urlsafe_b64decode(key + '=' * (-len(key) % 4))) == 32, 'Invalid license public key'
+          PY
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Prepare Android scaffold
+        run: bash setup_android.sh
+      - name: Analyze and test
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings
+          flutter test
+      - name: Compile unsigned release
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, re, shutil
+          p = Path('android/app/build.gradle.kts')
+          if not p.exists(): p = Path('android/app/build.gradle')
+          text, n = re.subn(r'(?m)^([ \t]*)signingConfig\s*=?\s*signingConfigs(?:\.getByName\(["\']debug["\']\)|\.debug)[ \t]*$', r'\1signingConfig = null', p.read_text())
+          assert n == 1, 'Unable to remove default debug signing'
+          p.write_text(text)
+          version = re.search(r'(?m)^version:\s*([\w.-]+)\+(\d+)\s*$', Path('pubspec.yaml').read_text())
+          assert version, 'Missing app version'
+          local = Path('android/local.properties')
+          props = {'sdk.dir': os.environ['ANDROID_HOME'], 'flutter.sdk': str(Path(shutil.which('flutter')).resolve().parent.parent), 'flutter.buildMode': 'release', 'flutter.versionName': version[1], 'flutter.versionCode': version[2]}
+          old = local.read_text().splitlines() if local.exists() else []
+          local.write_text(''.join(line+'\n' for line in old if line.split('=',1)[0] not in props) + ''.join(k+'='+v+'\n' for k,v in props.items()))
+          PY
+          (cd android && ./gradlew assembleRelease)
+          mkdir -p "$RUNNER_TEMP/studio-unsigned"
+          find build/app/outputs/apk/release -maxdepth 1 -name '*unsigned.apk' -print -quit | xargs -r -I{} cp '{}' "$RUNNER_TEMP/studio-unsigned/app.apk"
+          test -s "$RUNNER_TEMP/studio-unsigned/app.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: studio-unsigned-intermediate
+          path: ${{ runner.temp }}/studio-unsigned/app.apk
+          if-no-files-found: error
+          retention-days: 1
+  sign:
+    needs: android
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@v4
+        with:
+          name: studio-unsigned-intermediate
+          path: unsigned
+      - name: Sign and verify Gravity AI Studio APK
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.STUDIO_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.STUDIO_STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${KEYSTORE_B64:?Missing STUDIO_KEYSTORE_BASE64}"
+          : "${STORE_PASS:?Missing STUDIO_STORE_PASSWORD}"
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$key"
+          unset KEYSTORE_B64
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          mkdir signed
+          "$tools/zipalign" -f -P 16 4 unsigned/app.apk aligned.apk
+          "$tools/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-key-alias studio --ks-pass env:STORE_PASS --key-pass env:STORE_PASS --out signed/Gravity-AI-Studio-release.apk aligned.apk
+          "$tools/apksigner" verify --verbose signed/Gravity-AI-Studio-release.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Gravity-AI-Studio-Signed-Release
+          path: signed/Gravity-AI-Studio-release.apk
+          if-no-files-found: error
+          retention-days: 7
